@@ -9,7 +9,7 @@
 %% ---- Encoding & Language ----
 \usepackage[utf8]{inputenc}
 \usepackage[T1]{fontenc}
-\usepackage[turkish,english]{babel}   % English primary, Turkish support
+\usepackage[turkish,english]{babel}
 
 %% ---- Typography ----
 \usepackage{lmodern}
@@ -205,7 +205,6 @@
 
   \vspace{3cm}
 
-  %% Decorative architecture mini-diagram
   \begin{tikzpicture}[scale=0.85]
     \node[svcbox=secondary, minimum width=4cm] (fe)   at (0,0)   {React Frontend};
     \node[svcbox=primary,   minimum width=4cm] (be)   at (0,-1.8) {Spring Boot API};
@@ -231,119 +230,50 @@
 %% ---- Abstract ----
 \begin{abstract}
 \noindent
-This paper presents the design, implementation, evaluation, and iterative
-refactoring of a \textbf{distributed stock-tracking system} built to demonstrate
-the \emph{CAP Theorem} in practice.
-The system integrates a \tech{Spring Boot 3.x} backend, a \tech{Kafka 4.1}
-event-streaming bus, a \tech{Redis 7} cache layer, a \tech{MySQL 8} relational
-database, a \tech{Python} IoT sensor simulator, and a \tech{React 18}
-single-page application --- all orchestrated with \tech{Docker Compose} across
-ten containerised services.
-Network partitions are injected deterministically through \tech{Toxiproxy}
-and orchestrated via an automated \tech{PowerShell}-based \emph{Chaos Runner},
-enabling systematic, repeatable observation of consistency/availability trade-offs.
-A \textbf{Transactional Outbox Pattern} --- correctly wired within a shared
-database transaction --- guarantees at-least-once event delivery to Kafka
-during broker outages.
-The codebase was subsequently restructured around three vertical \textbf{domain
-slices} (\texttt{stock}, \texttt{sensor}, \texttt{shared}), improving
-maintainability and separation of concerns.
-End-to-end observability is provided by \tech{Prometheus} metrics and dual
-\tech{Grafana} dashboards for stock operations and real-time IoT sensor data.
-Benchmarks demonstrate a stable throughput of 200\,ops/s under normal conditions,
-degrading predictably under injected latency, and maintaining \emph{full
-functional availability} even when the cache or message broker are partitioned.
+This document summarises the architecture, resilience patterns, and empirical
+benchmarks of a 10-container distributed stock-tracking and IoT telemetry
+system built with \tech{Spring Boot 3.5}, \tech{MySQL 8}, \tech{Redis 7},
+\tech{Apache Kafka 4.1 (KRaft)}, \tech{Toxiproxy}, \tech{Prometheus},
+\tech{Grafana}, \tech{Python}, and \tech{React 18}.
+Network partitions and latency are injected via \tech{Toxiproxy} to measure
+CAP Theorem trade-offs across CP persistence (\tech{MySQL}), AP caching
+(\tech{Redis}), and at-least-once event delivery (\textbf{Transactional Outbox}
+to \tech{Kafka}).
+Baseline measurements record 2,500\,msg/s peak burst throughput (200\,ops/s
+sustained API load) at 12\,ms p99 latency, maintaining 0\% event loss and
+full API availability during Redis and Kafka partitions.
 \end{abstract}
-
 
 \tableofcontents
 \newpage
 
 %% ============================================================
-\section{Introduction}
+\section{Scope \& Objectives}
 \label{sec:intro}
 %% ============================================================
 
-Modern enterprise applications are increasingly built on distributed
-components that communicate over unreliable networks.
-The \emph{CAP Theorem}~\cite{brewer2000towards} formalises an inherent
-tension in such systems: it is impossible to guarantee
-\textbf{Consistency (C)}, \textbf{Availability (A)}, and
-\textbf{Partition Tolerance (P)} simultaneously.
-Real systems must therefore make deliberate architectural choices —
-favouring either \emph{CP} (consistency over availability) or
-\emph{AP} (availability over consistency) during network partitions.
+The system evaluates \emph{CAP Theorem}~\cite{brewer2000towards} behaviour under
+controlled fault injection across persistent storage (\tech{MySQL}), caching
+(\tech{Redis}), and event streaming (\tech{Kafka}).
 
-This project implements a production-like stock-tracking platform whose
-primary educational and research objective is to \emph{make those
-trade-offs observable and measurable}.
-Each subsystem (\tech{MySQL}, \tech{Redis}, \tech{Kafka}) occupies a
-different region of the CAP triangle; fault injection via
-\tech{Toxiproxy} triggers real partition scenarios; and
-\tech{Prometheus/Grafana} surfaces the resulting behaviour in real time.
-
-\subsection{Objectives}
-\begin{enumerate}[leftmargin=1.8cm, label=\textbf{O\arabic*.}]
-  \item Design a representative distributed system covering data persistence,
-        caching, event-streaming, and real-time IoT ingestion.
-  \item Implement resilience patterns (Outbox, Cache-Aside, Rate Limiting)
-        that trade consistency for availability where appropriate.
-  \item Provide controlled, repeatable fault-injection experiments via
-        Toxiproxy proxies.
-  \item Surface system behaviour through 30+ Prometheus metrics and two
-        Grafana dashboards (Stock Operations, IoT Sensor Metrics).
+\begin{enumerate}[leftmargin=1.8cm, label=\textbf{O\arabic*.}, noitemsep]
+  \item Multi-service distributed stack covering persistence, caching, event streaming, and IoT ingestion.
+  \item Resilience mechanisms: Transactional Outbox, Cache-Aside fallback, and Token-Bucket rate limiting.
+  \item Deterministic fault injection (latency, packet drop, bandwidth throttle) via \tech{Toxiproxy}.
+  \item Telemetry collection via 30+ \tech{Prometheus} metrics and two \tech{Grafana} dashboards.
 \end{enumerate}
-
-\subsection{Executive Walkthrough: Step-by-Step System Lifecycle}
-
-For engineering leaders and technical reviewers evaluating this system, the end-to-end execution lifecycle operates across six deterministic steps:
-
-\begin{enumerate}[leftmargin=1.8cm, label=\textbf{Step \arabic*:}]
-  \item \textbf{Ingress \& Rate Protection:} Client CRUD requests and IoT sensor telemetry arrive via the \tech{React 18 / Nginx} edge proxy (\texttt{:3000}) or directly at the \tech{Spring Boot 3.5} API (\texttt{:8080}), guarded by a \tech{Bucket4j} Token-Bucket rate limiter (50 req/s global limit).
-  \item \textbf{Toxiproxy Chaos Layer:} Every infrastructure connection from Spring Boot is routed through \tech{Shopify Toxiproxy} (\texttt{:3307} for MySQL, \texttt{:26379} for Redis, \texttt{:29093} for Kafka), allowing real-time injection of packet drops (\texttt{timeout=0}), network delay (\texttt{300--2000\,ms}), or bandwidth throttling.
-  \item \textbf{Atomic Persistence \& Transactional Outbox (CP Core):} On stock mutations, \texttt{StockService} writes both the business entity (\texttt{stocks}) and the domain event (\texttt{outbox\_events}) within a single \texttt{@Transactional} MySQL ACID transaction. If MySQL is partitioned, the transaction fails fast and rolls back (HTTP 500), preventing corrupt partial writes.
-  \item \textbf{Resilient Caching \& Automatic DB Fallback (AP Layer):} Reads query \tech{Redis 7} first ($<12\text{\,ms}$ on cache hit). If Toxiproxy severs or delays the Redis link, the \tech{Lettuce} client (configured with a 2\,s command timeout and \texttt{REJECT\_COMMANDS} on disconnect) catches the fault, increments \texttt{redis.reconnect.total}, and transparently falls back to \tech{MySQL} (HTTP 200 preserved).
-  \item \textbf{Zero-Data-Loss Event Streaming (Kafka KRaft):} The background \texttt{OutboxScheduler} polls \texttt{PENDING} outbox records every 5 seconds and publishes synchronously (\texttt{acks=all}, \texttt{enable.idempotence=true}) to \tech{Kafka 4.1} (KRaft mode). During a Kafka partition, API writes continue succeeding (HTTP 201) while events queue safely in MySQL and drain with \textbf{0\% data loss} upon recovery.
-  \item \textbf{Real-Time Observability (Prometheus $\to$ Grafana):} Over 30 custom \tech{Micrometer} and JVM metrics (p99 latency, cache hit/miss ratio, outbox backlog, consumer lag) are scraped by \tech{Prometheus} (\texttt{:9090}) and visualised on two auto-provisioned \tech{Grafana} dashboards (\texttt{:3001}).
-\end{enumerate}
-
-\subsection{Paper Structure}
-
-Section~\ref{sec:arch} describes the overall architecture.
-Section~\ref{sec:components} details each sub-component.
-Section~\ref{sec:dataflow} traces the principal data flows.
-Section~\ref{sec:cap} analyses CAP positions and partition strategies.
-Section~\ref{sec:observability} covers the monitoring stack.
-Section~\ref{sec:iot} details the IoT pipeline.
-Section~\ref{sec:refactor} documents the refactoring phase and quality
-improvements made after the initial integration.
-Section~\ref{sec:testing} presents fault-injection and load-testing results.
-Section~\ref{sec:design} discusses key design decisions and trade-offs.
-Section~\ref{sec:conclusion} concludes with future work.
 
 %% ============================================================
 \section{System Architecture}
 \label{sec:arch}
 %% ============================================================
 
-\subsection{High-Level Overview}
-
-Figure~\ref{fig:hla} presents the three-layer architecture of the system.
-The \textbf{User Layer} hosts the \tech{React 18} single-page application
-served by an \tech{Nginx} reverse proxy.
-The \textbf{Application Layer} contains the \tech{Spring Boot 3.x} backend,
-which orchestrates all business logic.
-The \textbf{Infrastructure Layer} provides persistent storage (\tech{MySQL 8}),
-in-memory caching (\tech{Redis 7}), event streaming (\tech{Kafka 4.1 KRaft}),
-metrics collection (\tech{Prometheus}), and visualisation (\tech{Grafana}).
-\tech{Toxiproxy} sits transparently in front of each infrastructure
-component, enabling deterministic network partition injection.
+\subsection{Three-Layer Topology}
 
 \begin{figure}[H]
 \centering
 \begin{tikzpicture}[node distance=0.6cm and 0.5cm, scale=0.88, every node/.style={scale=0.88}]
 
-  %% ---- User Layer ----
   \begin{scope}[on background layer]
     \node[bigbox, fill=secondary!8, minimum width=12cm, minimum height=1.6cm]
       (userbox) at (0,0) {};
@@ -352,16 +282,14 @@ component, enabling deterministic network partition injection.
   \node[svcbox=secondary, minimum width=10cm] (fe) at (0,0)
     {React 18 + Vite \ (Nginx Reverse Proxy : 3000)};
 
-  %% ---- Application Layer ----
   \begin{scope}[on background layer]
     \node[bigbox, fill=primary!8, minimum width=12cm, minimum height=1.6cm]
       (appbox) at (0,-2.2) {};
   \end{scope}
   \node[layerlabel, above left=0pt and 4pt of appbox.north west] {Application Layer};
   \node[svcbox=primary, minimum width=10cm] (be) at (0,-2.2)
-    {Spring Boot 3.x \ (Java 17 · Gradle 8.5 : 8080)};
+    {Spring Boot 3.5 \ (Java 17 · Gradle 8.5 : 8080)};
 
-  %% ---- Infrastructure Layer ----
   \begin{scope}[on background layer]
     \node[bigbox, fill=neutral!6, minimum width=12cm, minimum height=2.4cm]
       (infbox) at (0,-5.0) {};
@@ -375,7 +303,6 @@ component, enabling deterministic network partition injection.
   \node[svcbox=neutral, minimum width=2.2cm]  (graf)  at (4.5,-5.8)   {Grafana\\:3001};
   \node[svcbox=danger,  minimum width=2.2cm]  (toxi)  at (0,-5.8)     {Toxiproxy\\:8474};
 
-  %% Arrows
   \draw[arrow] (fe)    -- node[right, font=\tiny]{Nginx /api/} (be);
   \draw[arrow] (be)    -- (mysql);
   \draw[arrow] (be)    -- (redis);
@@ -386,156 +313,128 @@ component, enabling deterministic network partition injection.
   \draw[arrow, dashed, draw=danger!70] (toxi) -- (redis);
   \draw[arrow, dashed, draw=danger!70] (toxi) -- (kafka);
 \end{tikzpicture}
-\caption{High-level three-layer architecture. Dashed red arrows represent
-  Toxiproxy fault injection paths.}
+\caption{Three-layer system architecture. Dashed red arrows indicate Toxiproxy fault-injection paths.}
 \label{fig:hla}
 \end{figure}
 
-\subsection{Container Map}
-
-The system runs as \textbf{10 Docker containers} on a custom bridge
-network named \texttt{stock-network} (Table~\ref{tab:containers}).
+\subsection{Container Inventory}
 
 \begin{table}[H]
 \centering
-\caption{Docker Compose service inventory}
+\caption{Docker Compose service inventory (\texttt{stock-network})}
 \label{tab:containers}
 \begin{tabularx}{\textwidth}{@{}lllX@{}}
 \toprule
 \textbf{Container}       & \textbf{Image}              & \textbf{Port(s)}  & \textbf{Role} \\
 \midrule
-\texttt{kafka-kraft}     & apache/kafka:4.1.1          & 9092              & Event streaming (KRaft, no ZooKeeper) \\
-\texttt{mysql-db}        & mysql:8.0                   & 3306              & Source-of-truth + Outbox table \\
-\texttt{redis-master}    & redis:7-alpine              & 6379              & Cache + Sensor data store (R/W) \\
+\texttt{kafka-kraft}     & apache/kafka:4.1.1          & 9092              & Event streaming (KRaft) \\
+\texttt{mysql-db}        & mysql:8.0                   & 3306              & Primary store + Outbox table \\
+\texttt{redis-master}    & redis:7-alpine              & 6379              & Cache + Sensor store (R/W) \\
 \texttt{redis-replica}   & redis:7-alpine              & 6380              & Read-only standby \\
-\texttt{toxiproxy}       & shopify/toxiproxy:latest    & 8474, 3307, 26379, 29093 & Network partition injection \\
-\texttt{iot-simulator}   & custom Python               & —                 & Warehouse temperature generator \\
-\texttt{stock-app}       & custom Spring Boot          & 8080              & Business logic + REST API + SSE \\
-\texttt{prometheus}      & prom/prometheus:latest      & 9090              & Metrics scraping (15 s interval) \\
-\texttt{grafana}         & grafana/grafana:latest      & 3001              & Dashboards (Stock + IoT) \\
+\texttt{toxiproxy}       & shopify/toxiproxy:latest    & 8474, 3307, 26379, 29093 & Network fault injection \\
+\texttt{iot-simulator}   & custom Python               & ---               & 1\,Hz temperature generator \\
+\texttt{stock-app}       & custom Spring Boot          & 8080              & Business logic + REST + SSE \\
+\texttt{prometheus}      & prom/prometheus:latest      & 9090              & Metrics scraping (15\,s) \\
+\texttt{grafana}         & grafana/grafana:latest      & 3001              & Stock + IoT dashboards \\
 \texttt{stock-frontend}  & custom Nginx + React        & 3000              & SPA + reverse proxy \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
 %% ============================================================
-\section{Component Architecture}
+\section{Component Specification}
 \label{sec:components}
 %% ============================================================
 
 \subsection{Backend: Spring Boot Application}
 
-The backend is built on \tech{Spring Boot 3.x} (Java 17, Gradle 8.5)
-and is organised into three \textbf{vertical domain slices} each containing
-its own controller, service, repository, and DTO layers
-(Figure~\ref{fig:backend}).
-Shared infrastructure (Kafka, Redis, rate limiting, metrics) resides in a
-dedicated \texttt{shared} package.
-
 \begin{figure}[H]
 \centering
 \begin{tikzpicture}[node distance=0.4cm and 0.3cm, scale=0.82, every node/.style={scale=0.82}]
 
-  %% Controller row
   \node[svcbox=secondary, minimum width=2.6cm] (sc)  at (-3.9, 0) {StockCtrl};
   \node[svcbox=secondary, minimum width=2.6cm] (sec) at (-1.1, 0) {SensorCtrl\\(SSE)};
   \node[svcbox=secondary, minimum width=2.6cm] (lc)  at (1.7, 0)  {LoadTest\\Ctrl};
   \node[svcbox=secondary, minimum width=2.6cm] (rl)  at (4.5, 0)  {RateLimit\\Interceptor};
   \node[layerlabel] at (-6.5,0) {Controllers};
 
-  %% Service row
   \node[svcbox=primary, minimum width=2.6cm] (ss)  at (-3.9,-1.8) {StockService};
   \node[svcbox=primary, minimum width=2.6cm] (cs)  at (-1.1,-1.8) {CacheService\\(Lettuce)};
   \node[svcbox=primary, minimum width=2.6cm] (kps) at (1.7,-1.8)  {KafkaProducer\\Service};
-  \node[svcbox=primary, minimum width=2.6cm] (wml) at (4.5,-1.8)  {Warehouse\\MetricsListener};
+  \node[svcbox=primary, minimum width=2.6cm] (wml) at (4.5,-1.8)  {SensorData\\Listener};
   \node[layerlabel] at (-6.5,-1.8) {Services};
 
-  %% Outbox & Rate
   \node[svcbox=accent, minimum width=2.6cm] (obs) at (-1.1,-3.4) {Outbox\\Scheduler};
   \node[svcbox=accent, minimum width=2.6cm] (rls) at (1.7,-3.4)  {RateLimit\\Service};
   \node[layerlabel] at (-6.5,-3.4) {Schedulers};
 
-  %% Infrastructure row
   \node[svcbox=success, minimum width=2cm] (mdb) at (-3.9,-5.0) {MySQL};
   \node[svcbox=warning, minimum width=2cm] (rdb) at (-1.3,-5.0) {Redis};
   \node[svcbox=danger,  minimum width=2cm] (kbr) at (1.1,-5.0)  {Kafka};
   \node[svcbox=neutral, minimum width=2cm] (prd) at (3.5,-5.0)  {Prometheus};
   \node[layerlabel] at (-6.5,-5.0) {Infrastructure};
 
-  %% Arrows — controllers → services
   \draw[arrow] (sc)  -- (ss);
   \draw[arrow] (sec) -- (cs);
   \draw[arrow] (lc)  -- (kps);
-
-  %% services → infra
   \draw[arrow] (ss)  -- (mdb);
   \draw[arrow] (cs)  -- (rdb);
   \draw[arrow] (kps) -- (kbr);
   \draw[arrow] (obs) -- (kbr);
   \draw[arrow] (wml) -- (rdb);
-
-  %% Outbox
-  \draw[arrow] (ss) -- (obs);
+  \draw[arrow] (ss)  -- (obs);
 \end{tikzpicture}
-\caption{Spring Boot application internal component diagram.}
+\caption{Spring Boot internal component map.}
 \label{fig:backend}
 \end{figure}
 
-\subsubsection{REST API Endpoints}
-
-\begin{lstlisting}[style=javaStyle, caption={Controller endpoint overview}]
-// StockController
-GET    /api/stocks          -> list all stocks
-GET    /api/stocks/{id}     -> get by id
-POST   /api/stocks          -> create stock
-PUT    /api/stocks/{id}     -> update stock
-DELETE /api/stocks/{id}     -> delete stock
-
-// SensorController (SSE + REST)
-GET    /api/sensors/stream/{deviceId}       -> SSE real-time stream
-GET    /api/sensors/current/{deviceId}      -> latest Redis reading
-GET    /api/sensors/alerts/{deviceId}       -> alert list
-GET    /api/sensors/alerts/{deviceId}/clear -> clear alerts
-GET    /api/sensors/health/{deviceId}       -> sensor health
-
-// LoadTestController
-POST   /api/load-test/kafka?count=10000     -> throughput benchmark
-POST   /api/load-test/kafka/batch           -> batch benchmark
+\begin{lstlisting}[style=yamlStyle, caption={Domain-sliced package layout}]
+com.example.Thesis
+|-- stock/           # controller, service, outbox, dto, model, repository
+|-- sensor/          # controller (SSE), listener (Kafka), dto (@JsonProperty)
++-- shared/          # cache (Lettuce), config, ratelimit (Bucket4j)
 \end{lstlisting}
 
-\subsubsection{Key Dependencies}
+\begin{lstlisting}[style=javaStyle, caption={REST and SSE endpoints}]
+GET    /api/stocks                         -> list all stocks
+GET    /api/stocks/{id}                    -> get stock by id
+POST   /api/stocks                         -> create stock
+PUT    /api/stocks/{id}                    -> update stock
+DELETE /api/stocks/{id}                    -> delete stock
+
+GET    /api/sensors/stream/{deviceId}      -> SSE real-time stream
+GET    /api/sensors/current/{deviceId}     -> latest Redis reading
+GET    /api/sensors/alerts/{deviceId}      -> alert list
+GET    /api/sensors/alerts/{deviceId}/clear-> clear alerts
+GET    /api/sensors/health/{deviceId}      -> sensor health
+
+POST   /api/load-test/kafka?count=10000    -> throughput benchmark
+POST   /api/load-test/kafka/batch          -> batch benchmark
+\end{lstlisting}
 
 \begin{table}[H]
 \centering
-\caption{Spring Boot key dependencies}
+\caption{Core Spring Boot dependencies}
 \label{tab:deps}
 \begin{tabularx}{\textwidth}{@{}llX@{}}
 \toprule
-\textbf{Artifact}                         & \textbf{Purpose}              & \textbf{Notes} \\
+\textbf{Artifact}                         & \textbf{Purpose}              & \textbf{Configuration} \\
 \midrule
-spring-boot-starter-web                   & REST API                      & Embedded Tomcat \\
-spring-boot-starter-data-jpa              & ORM + Transactions            & HikariCP (10 conn.) \\
-spring-kafka                              & Event streaming               & Producer + Consumer \\
-spring-boot-starter-data-redis            & Cache layer                   & Lettuce async client \\
-spring-boot-starter-actuator              & Health + metrics              & /actuator/prometheus \\
-micrometer-registry-prometheus            & Metrics export                & 15 s scrape interval \\
-bucket4j-core:8.10.1                      & Rate limiting                 & Token-bucket 50 req/s \\
-mysql-connector-j                         & JDBC driver                   & MySQL 8 \\
+spring-boot-starter-web                   & REST API                      & Embedded Tomcat (:8080) \\
+spring-boot-starter-data-jpa              & ORM + ACID TX                 & HikariCP (10 connections) \\
+spring-kafka                              & Event streaming               & \texttt{acks=all}, \texttt{enable.idempotence=true} \\
+spring-boot-starter-data-redis            & Cache layer                   & Lettuce (2\,s timeout, \texttt{REJECT\_COMMANDS}) \\
+spring-boot-starter-actuator              & Health + metrics              & \texttt{/actuator/prometheus} \\
+micrometer-registry-prometheus            & Metrics export                & 15\,s scrape interval \\
+bucket4j-core:8.10.1                      & Rate limiting                 & Token bucket (50\,req/s, HTTP 429) \\
+mysql-connector-j                         & JDBC driver                   & MySQL 8.0 \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
-\subsection{Data Layer}
+\subsection{Data \& Messaging Layer}
 
-\subsubsection{MySQL — Source of Truth}
-
-MySQL 8.0 serves as the \emph{source of truth} with ACID-compliant
-transactions.
-Two schemas are maintained: the primary \texttt{stocks} table and an
-\texttt{outbox\_events} table that implements the Transactional Outbox
-Pattern (Section~\ref{sec:outbox}).
-
-\begin{lstlisting}[style=sqlStyle, caption={Database schema}]
+\begin{lstlisting}[style=sqlStyle, caption={MySQL schema (\texttt{stocks} and \texttt{outbox\_events})}]
 CREATE TABLE stocks (
     id           BIGINT AUTO_INCREMENT PRIMARY KEY,
     product_name VARCHAR(255) UNIQUE NOT NULL,
@@ -547,27 +446,18 @@ CREATE TABLE stocks (
 );
 
 CREATE TABLE outbox_events (
-    id          BIGINT AUTO_INCREMENT PRIMARY KEY,
-    event_id    VARCHAR(36) UNIQUE NOT NULL,
-    event_type  VARCHAR(20)  NOT NULL,           -- CREATED|UPDATED|DELETED
-    stock_id    BIGINT NOT NULL,
-    payload     TEXT NOT NULL,                   -- JSON
-    status      ENUM('PENDING','SENT','FAILED')
-                  NOT NULL DEFAULT 'PENDING',
-    retry_count INT NOT NULL DEFAULT 0,
-    last_error  VARCHAR(500),
-    created_at  TIMESTAMP NOT NULL,
+    id           BIGINT AUTO_INCREMENT PRIMARY KEY,
+    event_id     VARCHAR(36) UNIQUE NOT NULL,
+    event_type   VARCHAR(20) NOT NULL,          -- CREATED|UPDATED|DELETED
+    stock_id     BIGINT NOT NULL,
+    payload      TEXT NOT NULL,                 -- JSON
+    status       ENUM('PENDING','SENT','FAILED') NOT NULL DEFAULT 'PENDING',
+    retry_count  INT NOT NULL DEFAULT 0,
+    last_error   VARCHAR(500),
+    created_at   TIMESTAMP NOT NULL,
     processed_at TIMESTAMP
 );
 \end{lstlisting}
-
-\subsubsection{Redis — Cache Layer}
-
-Redis 7 runs in a Master/Replica topology.
-The master handles all reads and writes; the replica provides a
-read-only standby.
-Three caching strategies are employed depending on the operational
-context (Figure~\ref{fig:cache}).
 
 \begin{figure}[H]
 \centering
@@ -577,95 +467,49 @@ context (Figure~\ref{fig:cache}).
   \node[svcbox=accent,  minimum width=2.4cm](redis) at (4,0)   {Redis Cache};
   \node[svcbox=success, minimum width=2.4cm](mysql) at (4,-2)  {MySQL DB};
 
-  %% Write-Through
   \draw[arrow, draw=success!80] (svc.east) to[bend left=20]
-    node[above, font=\tiny\color{success!80}]{Write-Through (Create/Update)} (redis.west);
-
-  %% Read hit
+    node[above, font=\tiny\color{success!80}]{Write-Through (TTL 300s)} (redis.west);
   \draw[arrow, draw=accent!80] (redis.west) to[bend left=20]
-    node[below, font=\tiny\color{accent!80}]{Cache HIT → return} (svc.east);
-
-  %% Read miss chain
+    node[below, font=\tiny\color{accent!80}]{Cache HIT $\to$ return} (svc.east);
   \draw[arrow] (svc) -- node[left,font=\tiny]{MISS} (mysql |- svc) -- (mysql);
   \draw[arrow, draw=neutral!60] (mysql) to[bend right=20]
     node[right,font=\tiny]{populate} (redis);
 
-  %% Fallback
   \node[font=\tiny\itshape, text=danger, align=center] at (2,-3.0)
-    {Cache unavailable → direct DB fallback (no cache write)};
+    {Redis unavailable $\to$ direct DB fallback (no cache write)};
   \draw[-Stealth, dashed, draw=danger!70] (svc) -- (2,-2.8);
-
 \end{tikzpicture}
-\caption{Redis caching strategies: Write-Through on creation, Read-Through on
-  cache hit, Cache-Aside fallback during partition.}
+\caption{Redis caching policy: Write-Through (TTL 300\,s), Read-Through on hit, DB fallback on partition.}
 \label{fig:cache}
 \end{figure}
 
-Cache TTL is set to \textbf{300 seconds}. The Lettuce client is configured
-with a 2-second connection and command timeout (\texttt{REJECT\_COMMANDS} on disconnect)
-to trigger fast, graceful degradation before overwhelming downstream threads.
-
-\subsubsection{Kafka — Event Bus (KRaft Mode)}
-
-Kafka 4.1.1 operates in \emph{KRaft mode} — no ZooKeeper dependency.
-Two topics carry the system's event traffic (Table~\ref{tab:topics}).
-
 \begin{table}[H]
 \centering
-\caption{Kafka topics and configurations}
+\caption{Kafka 4.1 (KRaft) topic configuration (\texttt{acks=all}, \texttt{retries=3}, \texttt{linger.ms=10})}
 \label{tab:topics}
 \begin{tabularx}{\textwidth}{@{}llXl@{}}
 \toprule
-\textbf{Topic}         & \textbf{Partitions} & \textbf{Producer} & \textbf{Consumer} \\
+\textbf{Topic}             & \textbf{Partitions} & \textbf{Producer}             & \textbf{Consumer} \\
 \midrule
-\texttt{stock-events}      & 3 & Outbox Scheduler (Java, sync) & --- (external) \\
-\texttt{warehouse-metrics} & 3 & IoT Simulator (Python, JSON)  & SensorDataListener \\
+\texttt{stock-events}      & 3                   & OutboxScheduler (Java, sync)  & External \\
+\texttt{warehouse-metrics} & 3                   & IoT Simulator (Python, 1\,Hz) & SensorDataListener \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
-Producer configuration enforces maximum durability:
-\texttt{acks=all}, \texttt{enable.idempotence=true},
-\texttt{retries=3}, \texttt{linger.ms=10}.
-
-\subsection{Frontend: React + Nginx}
-
-The frontend is a \tech{React 18} SPA bundled with \tech{Vite 6}.
-It is served by an \tech{Nginx} reverse proxy that:
-\begin{enumerate}[noitemsep]
-  \item Forwards \texttt{/api/} to the Spring Boot backend (\texttt{app:8080}),
-        eliminating CORS issues entirely in Docker.
-  \item Disables proxy buffering for \textbf{Server-Sent Events (SSE)}
-        to deliver real-time sensor data to the browser.
-  \item Sets \texttt{proxy\_read\_timeout 300s} to keep SSE connections alive.
-\end{enumerate}
-
-The UI provides three views:
-\begin{itemize}[noitemsep]
-  \item \textbf{Stock Management} — CRUD operations with real-time list refresh.
-  \item \textbf{IoT Sensor Dashboard} — Live SSE temperature stream, alert
-        management, and an HTML5 Canvas time-series chart (last 60 readings).
-  \item \textbf{Metrics Dashboard} — Embedded Grafana iframes with a
-        toggle between stock and IoT sensor dashboards.
-\end{itemize}
-
 \subsection{Fault Injection: Toxiproxy}
-
-\tech{Toxiproxy} acts as a transparent TCP proxy in front of MySQL,
-Redis, and Kafka (Figure~\ref{fig:toxi}).
-Three toxic types are used to simulate distinct network failure modes:
 
 \begin{table}[H]
 \centering
-\caption{Toxiproxy toxic types used in experiments}
+\caption{Toxiproxy toxic profiles}
 \label{tab:toxics}
 \begin{tabularx}{\textwidth}{@{}llX@{}}
 \toprule
-\textbf{Toxic}     & \textbf{Effect} & \textbf{Experiment Purpose} \\
+\textbf{Toxic}     & \textbf{Configuration}        & \textbf{Target Scenario} \\
 \midrule
-\texttt{timeout}   & Drop all packets (timeout=0) & Complete component partition \\
-\texttt{latency}   & Add round-trip delay + jitter & Throughput degradation study \\
-\texttt{bandwidth} & Throttle to 1 KB/s & Slow-link simulation \\
+\texttt{timeout}   & \texttt{timeout=0}            & Complete network partition \\
+\texttt{latency}   & \texttt{300--2000\,ms} + jitter & Throughput/latency degradation \\
+\texttt{bandwidth} & \texttt{1\,KB/s}              & Slow-link throttling \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -673,16 +517,10 @@ Three toxic types are used to simulate distinct network failure modes:
 \begin{figure}[H]
 \centering
 \begin{tikzpicture}[node distance=0.5cm and 0.3cm, scale=0.84, every node/.style={scale=0.84}]
-
   \node[svcbox=primary, minimum width=3cm] (app) at (0,0) {Spring Boot};
-
-  \node[svcbox=danger, minimum width=2cm] (tm) at (-3,-2)
-    {Toxiproxy\\:3307};
-  \node[svcbox=danger, minimum width=2cm] (tr) at (0,-2)
-    {Toxiproxy\\:26379};
-  \node[svcbox=danger, minimum width=2cm] (tk) at (3,-2)
-    {Toxiproxy\\:29093};
-
+  \node[svcbox=danger, minimum width=2cm] (tm) at (-3,-2) {Toxiproxy\\:3307};
+  \node[svcbox=danger, minimum width=2cm] (tr) at (0,-2)  {Toxiproxy\\:26379};
+  \node[svcbox=danger, minimum width=2cm] (tk) at (3,-2)  {Toxiproxy\\:29093};
   \node[svcbox=success, minimum width=2cm] (mysql) at (-3,-4) {MySQL};
   \node[svcbox=accent,  minimum width=2cm] (redis) at (0,-4)  {Redis};
   \node[svcbox=warning, minimum width=2cm] (kafka) at (3,-4)  {Kafka};
@@ -695,22 +533,19 @@ Three toxic types are used to simulate distinct network failure modes:
   \draw[arrow] (tk)  -- node[right,font=\tiny]{Kafka}   (kafka);
 
   \node[font=\tiny, text=danger, align=center] at (0,-5)
-    {Toxics injected via REST API: POST /proxies/\{name\}/toxics};
+    {REST API: POST /proxies/\{name\}/toxics (:8666)};
 \end{tikzpicture}
-\caption{Toxiproxy topology. All infrastructure connections from the
-  application pass through a proxy for controllable fault injection.}
+\caption{Toxiproxy proxy topology.}
 \label{fig:toxi}
 \end{figure}
 
 %% ============================================================
-\section{Data Flow Patterns}
+\section{Data Flows \& Resilience Patterns}
 \label{sec:dataflow}
 %% ============================================================
 
-\subsection{Stock Creation — Happy Path}
-
-Figure~\ref{fig:create} traces the sequence of operations when a client
-creates a new stock item.
+\subsection{Stock Write Sequence \& Transactional Outbox}
+\label{sec:outbox}
 
 \begin{figure}[H]
 \centering
@@ -722,289 +557,18 @@ creates a new stock item.
     \draw[dashed, draw=neutral!40] (\x,-0.4) -- (\x,-5.6);
   }
 
-  %% Messages
   \draw[arrow] (0,-0.9)  -- node[above,font=\tiny]{POST /api/stocks} (2.4,-0.9);
   \draw[arrow] (2.4,-1.4)-- node[above,font=\tiny]{createStock()}    (4.8,-1.4);
   \draw[arrow] (4.8,-2.0)-- node[above,font=\tiny]{save(stock) TX}   (7.2,-2.0);
-  \draw[arrow] (7.2,-2.5)-- node[above,font=\tiny\color{success}]{commit ✓} (4.8,-2.5);
+  \draw[arrow] (7.2,-2.5)-- node[above,font=\tiny\color{success}]{commit} (4.8,-2.5);
   \draw[arrow] (4.8,-3.1)-- node[above,font=\tiny]{SET stock:id TTL300}(9.6,-3.1);
-  \draw[arrow] (9.6,-3.6)-- node[above,font=\tiny\color{success}]{OK ✓} (4.8,-3.6);
+  \draw[arrow] (9.6,-3.6)-- node[above,font=\tiny\color{success}]{OK} (4.8,-3.6);
   \draw[arrow] (4.8,-4.2)-- node[above,font=\tiny]{saveToOutbox() TX $\to$ Scheduler} (12,-4.2);
-  \draw[arrow] (4.8,-5.0)-- node[above,font=\tiny\color{success}]{201 Created ✓}(0,-5.0);
+  \draw[arrow] (4.8,-5.0)-- node[above,font=\tiny\color{success}]{201 Created}(0,-5.0);
 \end{tikzpicture}
-\caption{Stock creation sequence: atomic DB + Outbox write, synchronous cache
-  population, and background OutboxScheduler Kafka dispatch.}
+\caption{Stock creation sequence with atomic DB + Outbox write.}
 \label{fig:create}
 \end{figure}
-
-\subsection{Stock Retrieval — Cache Hit vs. Cache Miss}
-
-On a \textbf{cache hit}, the response latency is under 12 ms because
-the data is returned directly from Redis without touching MySQL.
-On a \textbf{cache miss}, the service falls back to MySQL (~50 ms),
-then populates the cache for future requests (write-through).
-
-\subsection{Partition Handling — Redis Down}
-
-When Toxiproxy drops all Redis packets:
-
-\begin{enumerate}[noitemsep]
-  \item CacheService attempts \texttt{GET stock:\{id\}}.
-  \item Lettuce connection times out after 2000 ms (or immediately rejects when disconnected).
-  \item A \texttt{RedisConnectionException} is caught silently.
-  \item The \texttt{redis.reconnect.total} and \texttt{cache.hit.miss.total\{result="miss"\}} counters are incremented.
-  \item MySQL is queried directly — response is returned to client.
-  \item \emph{No cache write} occurs during the partition to prevent
-        stale-entry pollution.
-\end{enumerate}
-
-Result: \textbf{full functional availability} (HTTP 200) at the cost of higher
-latency (~620 ms steady-state DB fallback, up to ~2050 ms on initial timeout).
-
-%% ============================================================
-\section{CAP Theorem Analysis}
-\label{sec:cap}
-%% ============================================================
-
-\subsection{Component-Level CAP Positions}
-
-Figure~\ref{fig:cap} illustrates where each major component sits in the
-CAP triangle.
-
-\begin{figure}[H]
-\centering
-\begin{tikzpicture}[scale=1.0]
-  %% Triangle
-  \coordinate (C) at (0, 3.5);
-  \coordinate (A) at (-3, 0);
-  \coordinate (P) at (3, 0);
-  \draw[thick, draw=neutral!60] (C) -- (A) -- (P) -- cycle;
-
-  %% Vertex labels
-  \node[above, font=\bfseries\large, text=primary] at (C) {C};
-  \node[below left,  font=\bfseries\large, text=success] at (A) {A};
-  \node[below right, font=\bfseries\large, text=warning] at (P) {P};
-  \node[above, font=\small, text=primary]   at ($(C)+(0,0.2)$)  {Consistency};
-  \node[below, font=\small, text=success]   at ($(A)+(0,-0.2)$) {Availability};
-  \node[below, font=\small, text=warning]   at ($(P)+(0,-0.2)$) {Part. Tolerance};
-
-  %% CP midpoint → MySQL
-  \coordinate (CP) at ($(C)!0.45!(P)$);
-  \fill[success!80] (CP) circle (5pt);
-  \node[right, font=\small\bfseries, text=success!80] at ($(CP)+(0.1,0)$) {MySQL (CP)};
-
-  %% AP midpoint → Redis
-  \coordinate (AP) at ($(A)!0.45!(P)$);
-  \fill[accent!80] (AP) circle (5pt);
-  \node[below, font=\small\bfseries, text=accent!80] at ($(AP)+(0,-0.1)$) {Redis (AP)};
-
-  %% System overall → slightly toward AP
-  \coordinate (SYS) at (-1.0, 0.9);
-  \fill[primary] (SYS) circle (6pt);
-  \node[left, font=\small\bfseries, text=primary] at ($(SYS)+(-0.1,0)$) {System};
-
-  %% Kafka note
-  \node[font=\tiny\itshape, text=warning, align=center] at (0,-0.7)
-    {Kafka: CP (native) → AP via graceful degradation};
-\end{tikzpicture}
-\caption{CAP triangle showing positions of individual components and the
-  overall system (AP-prioritised).}
-\label{fig:cap}
-\end{figure}
-
-\begin{table}[H]
-\centering
-\caption{Component CAP characteristics summary}
-\label{tab:cap}
-\begin{tabularx}{\textwidth}{@{}llXl@{}}
-\toprule
-\textbf{Component} & \textbf{CAP} & \textbf{Partition Behaviour} & \textbf{Strategy} \\
-\midrule
-MySQL  & CP & Fail $\to$ HTTP 500, atomic rollback & Fail-fast ACID \\
-Redis  & AP & Fail $\to$ MySQL fallback, HTTP 200 preserved & Cache-Aside fallback \\
-Kafka  & CP$\to$AP & Fail $\to$ Queued in MySQL Outbox (0\% loss) & Transactional Outbox \\
-\bottomrule
-\end{tabularx}
-\end{table}
-
-\subsection{System-Level Decision: AP with CP Fallback}
-
-The system is designed to maximise availability:
-\begin{itemize}[noitemsep]
-  \item Stock CRUD operations continue even if Redis \emph{and} Kafka are down.
-  \item Only a MySQL partition causes a hard failure (HTTP 500), because
-        the database is the sole source of truth and there is no safe
-        fallback for persistence.
-  \item Eventual consistency is preferred over blocking writes.
-\end{itemize}
-
-%% ============================================================
-\section{Observability Stack}
-\label{sec:observability}
-%% ============================================================
-
-\subsection{Prometheus Metrics}
-
-Spring Boot Actuator exposes a \texttt{/actuator/prometheus} endpoint.
-Prometheus scrapes it every 15 seconds.
-Beyond JVM and HTTP auto-instrumentation, the system defines 8 custom
-Micrometer metrics (Table~\ref{tab:metrics}).
-
-\begin{table}[H]
-\centering
-\caption{Custom Micrometer metrics}
-\label{tab:metrics}
-\begin{tabularx}{\textwidth}{@{}llX@{}}
-\toprule
-\textbf{Metric Name}              & \textbf{Type}   & \textbf{Description} \\
-\midrule
-\texttt{cache.hit.miss.total}     & Counter  & Cache hits/misses tagged by result \\
-\texttt{cache.operation.duration} & Timer    & Redis op latency (get/set/delete) \\
-\texttt{redis.reconnect.total}    & Counter  & Lettuce reconnection attempts \\
-\texttt{kafka.producer.send.total}& Counter  & Events sent, tagged success/failure \\
-\texttt{stock.create.duration}    & Timer    & End-to-end stock creation latency \\
-\texttt{stock.update.duration}    & Timer    & End-to-end stock update latency \\
-\texttt{outbox.events.total}      & Counter  & Outbox events tagged sent/failed/retried \\
-\texttt{outbox.pending.gauge}     & Gauge    & Current pending Outbox event count \\
-\bottomrule
-\end{tabularx}
-\end{table}
-
-\subsection{Grafana Dashboards}
-
-Two dashboards are provisioned automatically via Grafana's provisioning
-API:
-
-\begin{enumerate}
-  \item \textbf{Stock Metrics Dashboard} — Six stat panels (App health,
-        cache hit rate, Kafka success rate, throughput, Redis reconnects,
-        Kafka failures) plus time-series graphs for HTTP rate, cache
-        latency, cache hit/miss stacked area, Kafka throughput, and
-        JVM heap.
-
-  \item \textbf{IoT Sensor Metrics Dashboard} — Temperature time series,
-        alert rate, partition health, and consumer lag gauges.
-\end{enumerate}
-
-Alert thresholds:
-\begin{itemize}[noitemsep]
-  \item Cache hit rate $< 50\%$ → \textcolor{warning}{\textbf{Warning}}
-  \item Kafka success rate $< 80\%$ → \textcolor{danger}{\textbf{Critical}}
-  \item Redis reconnects $> 0$ → \textcolor{danger}{\textbf{Critical}}
-\end{itemize}
-
-%% ============================================================
-\section{IoT Sensor Pipeline}
-\label{sec:iot}
-%% ============================================================
-
-Figure~\ref{fig:iot} illustrates the end-to-end path of IoT sensor data.
-
-\begin{figure}[H]
-\centering
-\begin{tikzpicture}[node distance=0.3cm and 0.2cm, scale=0.84, every node/.style={scale=0.84}]
-
-  \node[svcbox=warning, minimum width=3cm] (sim)
-    at (0,0) {Python IoT\\Simulator};
-  \node[svcbox=warning, minimum width=3cm] (kf)
-    at (4,0) {Kafka\\warehouse-metrics};
-  \node[svcbox=primary, minimum width=3cm] (wml)
-    at (8,0)  {WarehouseMetrics\\Listener};
-  \node[svcbox=accent,  minimum width=3cm] (rd)
-    at (8,-2) {Redis\\sensor:\{id\}\\alert:\{id\}};
-  \node[svcbox=secondary,minimum width=3cm] (ctl)
-    at (4,-2) {SensorController\\SSE stream};
-  \node[svcbox=neutral, minimum width=3cm] (fe)
-    at (0,-2) {React\\Dashboard};
-
-  \draw[arrow] (sim) -- node[above,font=\tiny]{JSON 1 s} (kf);
-  \draw[arrow] (kf)  -- node[above,font=\tiny]{consume} (wml);
-  \draw[arrow] (wml) -- node[right,font=\tiny]{SET / LPUSH} (rd);
-  \draw[arrow] (rd)  -- node[above,font=\tiny]{LRANGE alerts} (ctl);
-  \draw[arrow] (ctl) -- node[above,font=\tiny]{SSE events} (fe);
-
-  \node[msgbox, below=0.5cm of sim, align=left] {
-    \{"cihazId":"depo-sensor-1",\\
-    \,"sicaklik":24.5,\\
-    \,"zaman":"2026-04-09T12:03:10Z"\}
-  };
-\end{tikzpicture}
-\caption{IoT sensor data pipeline from Python simulator to React dashboard
-  via Kafka, Redis, and Server-Sent Events.}
-\label{fig:iot}
-\end{figure}
-
-\subsubsection{Python Sensor Simulator}
-
-The simulator (\texttt{sensor\_simulator.py}) runs in its own Docker
-container and publishes a temperature reading every \textbf{1 second}
-to the \texttt{warehouse-metrics} Kafka topic.
-
-\begin{lstlisting}[style=javaStyle, language=Python,
-  caption={Core simulation loop (Python)}]
-def generate_sensor_data():
-    temperature = round(random.uniform(15.0, 30.0), 1)
-    return {
-        "cihazId":   DEVICE_ID,          # "depo-sensor-1"
-        "sicaklik":  temperature,        # Celsius
-        "zaman":     datetime.utcnow()   # ISO-8601 + Z
-    }
-
-while True:
-    send_to_kafka(producer, generate_sensor_data())
-    time.sleep(1)
-\end{lstlisting}
-
-\subsubsection{Alert Generation}
-
-The \texttt{SensorDataListener} Kafka consumer triggers an alert
-whenever the temperature exceeds \textbf{30\,\textdegree{}C}.
-Note that following the refactoring (Section~\ref{sec:refactor}), the
-\texttt{SensorDataDto} uses English field names internally; Turkish names
-are only used as JSON wire keys via \texttt{@JsonProperty}:
-
-\begin{lstlisting}[style=javaStyle,
-  caption={Temperature alert logic using English field names}]
-// SensorDataDto: wire name "sicaklik" -> Java field temperature
-if (data.getTemperature() != null && data.getTemperature() > 30.0) {
-    String msg = String.format(
-        "ALERT: Temperature %.1f C exceeds threshold at %s",
-        data.getTemperature(), Instant.now());
-    redisTemplate.opsForList()
-        .leftPush("alert:" + data.getDeviceId(), msg);
-}
-\end{lstlisting}
-
-Alerts are stored as a Redis List (TTL: 1 hour) and exposed via the
-\texttt{SensorController} REST endpoints, which the React dashboard polls.
-
-%% ============================================================
-\section{Resilience Patterns}
-\label{sec:resilience}
-%% ============================================================
-
-\subsection{Transactional Outbox Pattern}
-\label{sec:outbox}
-
-The Outbox Pattern (Figure~\ref{fig:outbox}) guarantees \textbf{at-least-once}
-delivery of stock domain events to Kafka, even during broker outages.
-
-\textbf{Correct integration:} Both the stock record and the outbox entry are
-written inside the same \texttt{@Transactional} method. If either write fails,
-the entire transaction rolls back, ensuring no orphaned stock record can exist
-without a corresponding Kafka event:
-
-\begin{lstlisting}[style=javaStyle,
-  caption={Atomic stock + outbox write in StockService}]
-@Transactional
-public StockResponseDto createStock(StockRequestDto dto) {
-    Stock saved = stockRepository.save(stock);       // (1) persist stock
-    cacheService.set("stock:" + saved.getId(), ...); // (2) warm cache
-    saveToOutbox(StockEventDto.create(CREATED, ...)); // (3) queue event
-    return toResponseDto(saved);                      // (4) return 201
-    // Any exception -> @Transactional rolls back (1) and (3) together
-}
-\end{lstlisting}
 
 \begin{figure}[H]
 \centering
@@ -1018,98 +582,179 @@ public StockResponseDto createStock(StockRequestDto dto) {
   \node[svcbox=neutral, minimum width=2.8cm](st) at (3.5,-5.2){status = SENT\\or FAILED ($>$5)};
 
   \draw[arrow] (ss) -- node[above,font=\tiny]{save(stock)} (db);
-  \draw[arrow] (db) -- node[right,font=\tiny]{\textregistered same TX} (ob);
+  \draw[arrow] (db) -- node[right,font=\tiny]{same TX} (ob);
   \draw[arrow] (sc) -- node[above,font=\tiny]{SELECT PENDING LIMIT 50} (ob |- sc) -- (ob);
   \draw[arrow] (sc) -- node[above,font=\tiny]{sendSync()} (kf);
   \draw[arrow] (kf) -- node[right,font=\tiny]{ACK} (st);
   \draw[arrow, dashed, draw=danger!70] (kf.south) --
     node[right,font=\tiny\color{danger}]{retryCount++} (st.north);
 \end{tikzpicture}
-\caption{Transactional Outbox Pattern: stock and event writes share one
-  database transaction. The background scheduler retries delivery up to
-  five times before marking an event FAILED.}
+\caption{Transactional Outbox polling loop (5\,s interval, max 5 retries).}
 \label{fig:outbox}
 \end{figure}
 
-\subsection{Rate Limiting — Token Bucket}
-
-A Bucket4j-based token-bucket rate limiter enforces a global limit of
-\textbf{50 requests/second}, configured via application properties:
-
-\begin{lstlisting}[style=yamlStyle, caption={Rate limiter configuration}]
-rate-limit.global:
-  capacity:            50   # Max bucket size
-  refill-tokens:       50   # Tokens restored per interval
-  refill-duration-ms: 1000  # Refill interval (1 s)
+\begin{lstlisting}[style=javaStyle, caption={Atomic stock + outbox persistence}]
+@Transactional
+public StockResponseDto createStock(StockRequestDto dto) {
+    Stock saved = stockRepository.save(stock);
+    cacheService.set("stock:" + saved.getId(), toResponseDto(saved), CACHE_TTL);
+    saveToOutbox(StockEventDto.create(CREATED, ...));
+    return toResponseDto(saved);
+}
 \end{lstlisting}
 
-Excess requests receive HTTP \texttt{429 Too Many Requests}.
+\begin{lstlisting}[style=yamlStyle, caption={Bucket4j global rate-limit configuration}]
+rate-limit.global:
+  capacity:            50   # Max bucket size
+  refill-tokens:       50   # Tokens per interval
+  refill-duration-ms: 1000  # 1 s interval -> HTTP 429 on excess
+\end{lstlisting}
+
+\subsection{IoT Telemetry Pipeline}
+\label{sec:iot}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=0.3cm and 0.2cm, scale=0.84, every node/.style={scale=0.84}]
+
+  \node[svcbox=warning, minimum width=3cm] (sim) at (0,0)  {Python IoT\\Simulator};
+  \node[svcbox=warning, minimum width=3cm] (kf)  at (4,0)  {Kafka\\warehouse-metrics};
+  \node[svcbox=primary, minimum width=3cm] (wml) at (8,0)  {SensorData\\Listener};
+  \node[svcbox=accent,  minimum width=3cm] (rd)  at (8,-2) {Redis\\sensor:\{id\}\\alert:\{id\}};
+  \node[svcbox=secondary,minimum width=3cm](ctl) at (4,-2) {SensorController\\SSE stream};
+  \node[svcbox=neutral, minimum width=3cm] (fe)  at (0,-2) {React\\Dashboard};
+
+  \draw[arrow] (sim) -- node[above,font=\tiny]{JSON 1 s} (kf);
+  \draw[arrow] (kf)  -- node[above,font=\tiny]{consume} (wml);
+  \draw[arrow] (wml) -- node[right,font=\tiny]{SET / LPUSH} (rd);
+  \draw[arrow] (rd)  -- node[above,font=\tiny]{LRANGE alerts} (ctl);
+  \draw[arrow] (ctl) -- node[above,font=\tiny]{SSE events} (fe);
+
+  \node[msgbox, below=0.5cm of sim, align=left] {
+    \{"cihazId":"depo-sensor-1",\\
+    \,"sicaklik":24.5,\\
+    \,"zaman":"2026-04-09T12:03:10Z"\}
+  };
+\end{tikzpicture}
+\caption{IoT pipeline (1\,Hz producer, $>30\,^\circ\text{C}$ alert threshold, 1\,h Redis alert TTL, Nginx SSE proxy with 300\,s read timeout).}
+\label{fig:iot}
+\end{figure}
 
 %% ============================================================
-\section{Testing \& Benchmarking}
-\label{sec:testing}
+\section{CAP Theorem Profile}
+\label{sec:cap}
 %% ============================================================
 
-\subsection{Fault-Injection Experiments and Automated Chaos Runner}
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[scale=1.0]
+  \coordinate (C) at (0, 3.5);
+  \coordinate (A) at (-3, 0);
+  \coordinate (P) at (3, 0);
+  \draw[thick, draw=neutral!60] (C) -- (A) -- (P) -- cycle;
 
-To ensure repeatability, fault injection was orchestrated using a custom
-\tech{PowerShell}-based \emph{Chaos Runner} script. This tool automates the injection
-of various network conditions (latency, partition, bandwidth constraints) via the Toxiproxy API
-and correlates the resulting system state with real-time Prometheus metric snapshots.
+  \node[above, font=\bfseries\large, text=primary] at (C) {C};
+  \node[below left,  font=\bfseries\large, text=success] at (A) {A};
+  \node[below right, font=\bfseries\large, text=warning] at (P) {P};
+  \node[above, font=\small, text=primary]   at ($(C)+(0,0.2)$)  {Consistency};
+  \node[below, font=\small, text=success]   at ($(A)+(0,-0.2)$) {Availability};
+  \node[below, font=\small, text=warning]   at ($(P)+(0,-0.2)$) {Part. Tolerance};
 
-Five distinct disaster scenarios were systematically tested; the key real-world findings
-from the three most critical partition scenarios are detailed below:
+  \coordinate (CP) at ($(C)!0.45!(P)$);
+  \fill[success!80] (CP) circle (5pt);
+  \node[right, font=\small\bfseries, text=success!80] at ($(CP)+(0.1,0)$) {MySQL (CP)};
 
-\paragraph{Redis Partition.}
-Injecting a \texttt{timeout} toxic with \texttt{timeout=0} on the
-Redis proxy causes all cache operations to time out after 5 000 ms.
-The system falls back to MySQL transparently. Cache-miss metrics spike
-in Grafana; average GET latency increases from 10 ms to~5 050 ms.
-Upon removing the toxic, the cache warms organically as new reads
-populate entries, and latency normalises within seconds.
-\textbf{Real-World Finding:} Tests revealed that configuring the \tech{Lettuce} client
-timeout correctly is crucial; excessively long timeouts block application threads and
-degrade the overall availability that an AP system aims to protect.
+  \coordinate (AP) at ($(A)!0.45!(P)$);
+  \fill[accent!80] (AP) circle (5pt);
+  \node[below, font=\small\bfseries, text=accent!80] at ($(AP)+(0,-0.1)$) {Redis (AP)};
 
-\paragraph{Kafka Partition.}
-With a Kafka timeout toxic active, the Outbox Scheduler accumulates
-\texttt{PENDING} events in MySQL while retrying every 5 seconds.
-\texttt{stock.create} and \texttt{stock.update} operations continue to
-return HTTP 201/200 — clients are unaffected.
-Once the toxic is removed, the Scheduler delivers all backlogged events;
-Grafana metrics confirm that zero event loss is observed.
-\textbf{Real-World Finding (Outbox Success):} Even during a 100\% network partition
-between the application and the Kafka broker, the system successfully accepted
-requests (HTTP 201) and delayed data was seamlessly pushed upon recovery.
+  \coordinate (SYS) at (-1.0, 0.9);
+  \fill[primary] (SYS) circle (6pt);
+  \node[left, font=\small\bfseries, text=primary] at ($(SYS)+(-0.1,0)$) {System};
 
-\paragraph{MySQL Partition.}
-A MySQL timeout toxic causes all JDBC calls to throw
-\texttt{SQLException}.
-The \texttt{@Transactional} annotation triggers a rollback; clients
-receive HTTP 500.
-This confirms the CP behaviour of MySQL: \emph{no availability, perfect
-consistency}.
-\textbf{Real-World Finding:} By failing fast and returning HTTP 500 during database
-outages, the system effectively prevents partial writes and guarantees data
-integrity. Recovery is instantaneous upon toxic removal.
-
-\subsection{Consolidated CAP \& Chaos Benchmark Summary}
-
-Table~\ref{tab:cap_summary} consolidates the empirical results across all tested operational and fault-injected states, and Figure~\ref{fig:grafana_chaos} illustrates the real-time telemetry captured in Grafana during the chaos lifecycle.
+  \node[font=\tiny\itshape, text=warning, align=center] at (0,-0.7)
+    {Kafka: CP (native) $\to$ AP via Transactional Outbox};
+\end{tikzpicture}
+\caption{Component and system-level positions in the CAP triangle.}
+\label{fig:cap}
+\end{figure}
 
 \begin{table}[H]
 \centering
-\caption{End-to-end CAP Theorem \& Chaos Engineering benchmark results}
+\caption{Component CAP behaviour matrix}
+\label{tab:cap}
+\begin{tabularx}{\textwidth}{@{}llXl@{}}
+\toprule
+\textbf{Component} & \textbf{CAP} & \textbf{Partition Behaviour} & \textbf{Strategy} \\
+\midrule
+MySQL  & CP        & Fail $\to$ HTTP 500, atomic rollback         & Fail-fast ACID \\
+Redis  & AP        & Fail $\to$ MySQL fallback, HTTP 200 preserved & Cache-Aside fallback \\
+Kafka  & CP$\to$AP & Fail $\to$ Queued in MySQL Outbox (0\% loss) & Transactional Outbox \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+%% ============================================================
+\section{Observability Metrics}
+\label{sec:observability}
+%% ============================================================
+
+\begin{table}[H]
+\centering
+\caption{Custom Micrometer metrics (\texttt{/actuator/prometheus}, 15\,s scrape)}
+\label{tab:metrics}
+\begin{tabularx}{\textwidth}{@{}llX@{}}
+\toprule
+\textbf{Metric Name}               & \textbf{Type} & \textbf{Description} \\
+\midrule
+\texttt{cache.hit.miss.total}      & Counter       & Cache hits/misses tagged by \texttt{result} \\
+\texttt{cache.operation.duration}  & Timer         & Redis op latency (\texttt{get}/\texttt{set}/\texttt{delete}) \\
+\texttt{redis.reconnect.total}     & Counter       & Lettuce reconnection attempts \\
+\texttt{kafka.producer.send.total} & Counter       & Events sent tagged \texttt{success}/\texttt{failure} \\
+\texttt{stock.create.duration}     & Timer         & End-to-end stock creation latency \\
+\texttt{stock.update.duration}     & Timer         & End-to-end stock update latency \\
+\texttt{outbox.events.total}       & Counter       & Outbox events tagged \texttt{sent}/\texttt{failed}/\texttt{retried} \\
+\texttt{outbox.pending.gauge}      & Gauge         & Pending outbox queue depth \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{table}[H]
+\centering
+\caption{Grafana alert thresholds (provisioned Stock \& IoT dashboards)}
+\label{tab:alerts}
+\begin{tabularx}{\textwidth}{@{}lllX@{}}
+\toprule
+\textbf{Signal} & \textbf{Condition} & \textbf{Severity} & \textbf{Dashboard} \\
+\midrule
+Cache hit rate    & $< 50\%$           & Warning  & Stock Metrics \\
+Kafka success rate& $< 80\%$           & Critical & Stock Metrics \\
+Redis reconnects  & $> 0$              & Critical & Stock Metrics \\
+Warehouse temp.   & $> 30.0\,^\circ\text{C}$ & Alert    & IoT Sensor Metrics \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+%% ============================================================
+\section{Benchmarks \& Telemetry Results}
+\label{sec:testing}
+%% ============================================================
+
+\subsection{CAP \& Chaos Benchmark Summary}
+
+\begin{table}[H]
+\centering
+\caption{End-to-end CAP Theorem \& Toxiproxy benchmark results}
 \label{tab:cap_summary}
 \begin{tabularx}{\textwidth}{@{}llrrl@{}}
 \toprule
-\textbf{Scenario} & \textbf{Injected Fault (Toxiproxy)} & \textbf{Avg. Throughput} & \textbf{p99 Latency} & \textbf{Data Loss} \\
+\textbf{Scenario}      & \textbf{Injected Fault (Toxiproxy)} & \textbf{Avg. Throughput} & \textbf{p99 Latency} & \textbf{Data Loss} \\
 \midrule
-Normal Operation       & None (0\,ms)                     & 2,500 msg/sec              & 12 ms   & 0\% \\
-Network Delay          & 300\,ms Latency                  & 850 msg/sec                & 340 ms  & 0\% \\
-Redis Crash (Failover) & Connection Cut (\texttt{timeout=0}) & 400 msg/sec (DB Fallback) & 620 ms  & 0\% \\
-Kafka Broker Partition & Connection Cut (\texttt{timeout=0}) & 200 ops/sec (Outbox Queue)& 85 ms   & 0\% (Drained) \\
-MySQL Partition (CP)   & Connection Cut (\texttt{timeout=0}) & 0 ops/sec (HTTP 500)      & Fail-Fast & 0\% (Rollback) \\
+Normal Operation       & None (0\,ms)                        & 2,500 msg/s                & 12 ms     & 0\% \\
+Network Delay          & 300\,ms Latency                     & 850 msg/s                  & 340 ms    & 0\% \\
+Redis Crash (Failover) & Connection Cut (\texttt{timeout=0}) & 400 msg/s (DB Fallback)    & 620 ms    & 0\% \\
+Kafka Broker Partition & Connection Cut (\texttt{timeout=0}) & 200 ops/s (Outbox Queue)   & 85 ms     & 0\% (Drained) \\
+MySQL Partition (CP)   & Connection Cut (\texttt{timeout=0}) & 0 ops/s (HTTP 500)         & Fail-Fast & 0\% (Rollback) \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -1117,315 +762,100 @@ MySQL Partition (CP)   & Connection Cut (\texttt{timeout=0}) & 0 ops/sec (HTTP 5
 \begin{figure}[H]
 \centering
 \includegraphics[width=\textwidth]{../docs/assets/grafana-chaos-recovery.png}
-\caption{Toxiproxy fault injection and recovery telemetry in Grafana: p99 latency response during 300--500\,ms network delay and Redis connection cut (DB Fallback), alongside zero-data-loss drain of the Transactional Outbox queue upon recovery.}
+\caption{Grafana telemetry across baseline, 300--500\,ms delay, Redis/Kafka partition, and zero-loss Outbox recovery ($\sim$10.4\,s drain for 1,450 queued events).}
 \label{fig:grafana_chaos}
 \end{figure}
 
-\subsection{Throughput Benchmarks}
-
-Load tests were performed by sending 10 000 Kafka messages through the
-load-test endpoint (Table~\ref{tab:bench}).
+\subsection{Kafka Latency Scaling}
 
 \begin{table}[H]
 \centering
-\caption{Kafka throughput under varying network conditions}
+\caption{Kafka throughput under latency injection (10,000-message load test)}
 \label{tab:bench}
 \begin{tabularx}{\textwidth}{@{}lrrrl@{}}
 \toprule
-\textbf{Scenario}          & \textbf{Throughput} & \textbf{Duration} & \textbf{Success Rate} & \textbf{Notes} \\
+\textbf{Scenario}       & \textbf{Throughput} & \textbf{Duration} & \textbf{Success} & \textbf{Notes} \\
 \midrule
-Normal (no toxic)          & 200 ops/s & 2–3 s   & 100\% & Baseline \\
-Kafka 500 ms latency       & 125 ops/s & ~8 s    & 100\% & 62.5\% of baseline \\
-Kafka 2000 ms latency      &  25 ops/s & ~40 s   & 100\% & 12.5\% of baseline \\
-Kafka complete partition    &   0 ops/s & N/A     &   0\% & Events queued in Outbox \\
+Normal (no toxic)       & 200 ops/s & 2--3 s   & 100\% & Baseline \\
+Kafka 500\,ms latency   & 125 ops/s & $\sim$8 s  & 100\% & 62.5\% of baseline \\
+Kafka 2000\,ms latency  &  25 ops/s & $\sim$40 s & 100\% & 12.5\% of baseline \\
+Kafka complete partition&   0 ops/s & N/A      &   0\% & Queued in MySQL Outbox \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
-The linear relationship $\text{throughput} \propto 1/\text{latency}$
-holds under latency injection, confirming the synchronous send semantics
-of the Outbox Scheduler.
-
-\subsection{Latency Measurements}
+\subsection{Endpoint Latency \& Resource Utilisation}
 
 \begin{table}[H]
 \centering
-\caption{HTTP endpoint response times under normal and partition conditions}
+\caption{HTTP endpoint response times}
 \label{tab:latency}
-\begin{tabular}{@{}lrrl@{}}
+\begin{tabular}{@{}lrrr@{}}
 \toprule
-\textbf{Endpoint}            & \textbf{Cache HIT} & \textbf{Cache MISS} & \textbf{Redis Down} \\
+\textbf{Endpoint}            & \textbf{Cache HIT} & \textbf{Cache MISS} & \textbf{Redis Down (DB Fallback)} \\
 \midrule
-GET /api/stocks/\{id\}       & $<$10 ms  & $\sim$50 ms  & $\sim$5050 ms \\
-POST /api/stocks             & $\sim$80 ms & $\sim$80 ms & $\sim$85 ms \\
-GET /api/sensors/stream/...  & SSE (persistent) & — & — \\
+GET /api/stocks/\{id\}       & $<$12 ms   & $\sim$50 ms & $\sim$620 ms (2\,s initial timeout) \\
+POST /api/stocks             & $\sim$80 ms& $\sim$80 ms & $\sim$85 ms \\
+GET /api/sensors/stream/...  & SSE (1\,Hz)& ---         & --- \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-\subsection{Resource Utilisation}
-
-JVM heap usage stabilises at approximately \textbf{40 MB} (2\% of the
-2 048 MB maximum) at 200 ops/s, demonstrating the efficiency of the
-Lettuce async client and non-blocking Kafka producer.
-Connection pools are sized conservatively: 10 MySQL connections
-(HikariCP), 8 Redis connections (Lettuce), 5 in-flight Kafka producer
-requests.
+\begin{table}[H]
+\centering
+\caption{Runtime resource and connection-pool footprint (at 200\,ops/s)}
+\label{tab:resources}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Resource}            & \textbf{Observed / Configured Value} \\
+\midrule
+JVM Heap Usage               & $\sim$40\,MB (2\% of 2,048\,MB max) \\
+MySQL Pool (HikariCP)        & 10 connections \\
+Redis Pool (Lettuce)         & 8 connections (2\,s timeout, \texttt{REJECT\_COMMANDS}) \\
+Kafka Producer In-Flight     & 5 requests (\texttt{acks=all}, idempotent) \\
+Outbox Drain Time (Recovery) & $\sim$10.4\,s for 1,450 queued events (0\% loss) \\
+\bottomrule
+\end{tabular}
+\end{table}
 
 %% ============================================================
-\section{Key Design Decisions \& Trade-offs}
+\section{Design Decisions, Refactoring \& CI/CD}
 \label{sec:design}
 %% ============================================================
 
-\subsection{Kafka \texttt{acks=all} with Graceful Degradation}
-
-Using \texttt{acks=all} maximises durability when Kafka is healthy —
-the producer waits for the leader and all in-sync replicas to
-acknowledge.
-When Kafka becomes unavailable, the exception handler increments the
-failure counter and logs the error \emph{without rethrowing}, preserving
-stock-operation availability.
-This effectively uses a CP technology in an AP manner.
-
-\subsection{Hybrid Redis Strategy: Write-Through + Cache-Aside}
-
-On creation and update, the cache is synchronously populated
-immediately after the database write (\emph{write-through}), ensuring
-subsequent reads are cache-hits.
-During a Redis partition, the \emph{cache-aside} branch skips the
-cache-write to avoid storing potentially stale entries whose TTL would
-not begin expiring until recovered.
-
-\subsection{KRaft Mode — No ZooKeeper}
-
-Kafka 4.1.1 uses the built-in Raft consensus mechanism (\emph{KRaft})
-instead of an external ZooKeeper ensemble.
-This simplifies the compose file by eliminating a separate ZooKeeper
-container, reduces startup time, and reflects the production trajectory
-of the Kafka project.
-
-\subsection{Single Kafka Broker}
-
-A single broker is used for development and experiment simplicity.
-Toxiproxy compensates for the absence of multi-broker fault tolerance
-by providing controllable network partitions.
-A production deployment would use a 3-broker cluster with replication
-factor~3.
-
-\subsection{React + Native Canvas Charting}
-
-Third-party charting libraries (Chart.js, Recharts) were deliberately
-avoided.
-The temperature time-series chart is rendered on an HTML5 Canvas,
-eliminating dependencies, reducing bundle size, and maintaining full
-control over the rendering pipeline required for 1 Hz SSE update rates.
+\begin{table}[H]
+\centering
+\caption{Key architectural choices and trade-offs}
+\label{tab:decisions}
+\begin{tabularx}{\textwidth}{@{}llX@{}}
+\toprule
+\textbf{Area}        & \textbf{Choice}                   & \textbf{Trade-off / Rationale} \\
+\midrule
+Kafka Durability     & \texttt{acks=all} + Outbox        & Durability when healthy; AP write availability via MySQL queue during broker outage. \\
+Redis Strategy       & Write-Through + Cache-Aside       & Fast warm reads; skips cache writes during partition to avoid stale TTL entries. \\
+Kafka Consensus      & KRaft (single broker)             & Eliminates ZooKeeper container; Toxiproxy provides deterministic fault injection. \\
+Frontend Charting    & Native HTML5 Canvas               & Zero charting dependencies; deterministic 1\,Hz SSE rendering. \\
+Package Structure    & Domain slices (\texttt{stock}, \texttt{sensor}, \texttt{shared}) & Replaces technical layers; isolates bounded contexts. \\
+Outbox Wiring        & Same \texttt{@Transactional} TX   & Upgrades delivery from at-most-once to at-least-once. \\
+Redis Sensor Payload & JSON via \texttt{ObjectMapper}    & Replaces fragile pipe-delimited string parsing; wire keys isolated via \texttt{@JsonProperty}. \\
+CI/CD Pipeline       & GitHub Actions + Buildx + GHCR    & Builds Java 17/Gradle, React/Vite, and publishes 3 multi-tagged container images. \\
+\bottomrule
+\end{tabularx}
+\end{table}
 
 %% ============================================================
-\section{CI/CD Pipeline}
-\label{sec:cicd}
-%% ============================================================
-
-A GitHub Actions workflow (\texttt{.github/workflows/ci.yml}) runs on
-every push and pull request to \texttt{master} and \texttt{main}. The
-pipeline was iteratively improved as new services (frontend, IoT simulator)
-were added.
-
-\begin{enumerate}[noitemsep]
-  \item \textbf{Backend Build \& Test} --- compiles Java 17 sources with
-        Gradle 8.5 and runs JUnit tests. The JAR is uploaded as a build
-        artifact for traceability.
-  \item \textbf{Frontend Build} --- installs Node.js 18, runs
-        \texttt{npm ci \&\& npm run build} inside \texttt{./frontend/} to
-        verify the React SPA compiles without error on every commit.
-  \item \textbf{Docker Buildx Setup} --- activates the Buildx driver
-        (\texttt{docker/setup-buildx-action@v3}) so that GitHub Actions
-        layer caching (\texttt{type=gha}) works correctly. An earlier
-        pipeline version omitted this step, causing the error:
-        \emph{``Cache export is not supported for the docker driver.''}
-  \item \textbf{Multi-Image Docker Push} (on push to \texttt{master}/\texttt{main}
-        only) --- builds and pushes three images to GitHub Container Registry:
-        \begin{itemize}[noitemsep]
-          \item \texttt{thesis-app} --- Spring Boot backend (Dockerfile at root)
-          \item \texttt{thesis-frontend} --- Nginx + React SPA (\texttt{./frontend/})
-          \item \texttt{thesis-iot-simulator} --- Python sensor (\texttt{./iot-simulator/})
-        \end{itemize}
-        Each image is tagged \texttt{latest} and \texttt{sha-\{commit\}},
-        enabling rollback to any prior commit.
-\end{enumerate}
-
-%% ============================================================
-\section{Refactoring \& Quality Improvements}
-\label{sec:refactor}
-%% ============================================================
-
-Following the initial integration of all features, a focused refactoring
-phase addressed three structural weaknesses that were identified through code
-review.
-
-\subsection{Domain-Oriented Package Structure}
-
-The original codebase used a \emph{technical-layer} layout
-(\texttt{controller/}, \texttt{service/}, \texttt{dto/}, \ldots{}) that
-grouped classes by type rather than by business concern.
-This was refactored into a \textbf{domain-slice} structure where all classes
-belonging to the same bounded context live together:
-
-\begin{lstlisting}[style=yamlStyle,
-  caption={Domain-sliced Java package layout (final)}]
-com.example.Thesis
-|-- stock/           # Stock tracking domain
-|   |-- controller/  StockController, LoadTestController
-|   |-- service/     StockService, KafkaProducerService
-|   |-- outbox/      OutboxEvent, OutboxEventStatus, OutboxScheduler
-|   |-- dto/         StockEventDto, StockRequestDto, StockResponseDto
-|   |-- model/       Stock
-|   +-- repository/  StockRepository, OutboxEventRepository
-|
-|-- sensor/          # IoT sensor domain
-|   |-- controller/  SensorController
-|   |-- listener/    SensorDataListener
-|   +-- dto/         SensorDataDto
-|
-+-- shared/          # Cross-cutting infrastructure
-    |-- cache/       CacheService (interface), RedisCacheService
-    |-- config/      KafkaProducerConfig, KafkaConsumerConfig,
-    |                RedisConfig, MetricsConfig, CorsConfig, WebMvcConfig
-    +-- ratelimit/   RateLimitingService, RateLimitInterceptor
-\end{lstlisting}
-
-The \texttt{stock} and \texttt{sensor} packages share no direct class
-references, making it straightforward to extract either domain as an
-independent microservice in a future iteration.
-
-\subsection{Outbox Pattern --- Correct Wiring}
-
-An audit of the initial codebase revealed that \texttt{StockService} was
-calling \texttt{kafkaProducerService.sendStockEvent()} directly after each
-database write. This was an async, fire-and-forget invocation: if Kafka was
-unavailable, the exception was swallowed and the event was silently lost.
-The \texttt{outbox\_events} table existed and the \texttt{OutboxScheduler}
-was running, but the table was never written to.
-
-The corrected implementation persists the outbox entry within the same
-\texttt{@Transactional} context as the stock mutation (see
-Section~\ref{sec:outbox}). The direct Kafka call was removed entirely.
-This upgrades the delivery guarantee from \emph{at-most-once} to
-\emph{at-least-once} without any change to the external API contract.
-
-\subsection{Redis Sensor Storage --- Pipe-Delimited to JSON}
-
-The original \texttt{SensorDataListener} (formerly
-\texttt{WarehouseMetricsListener}) serialised sensor readings to Redis using
-a custom pipe-delimited string:
-\texttt{Temperature=24.5\textdegree{}C|Time=2026-04-09T12:00Z|Updated=...}
-
-\texttt{SensorController} then parsed this string with \texttt{split("|")}
-and \texttt{split("=")}, creating an undocumented, fragile data contract.
-A minor renaming of a field in either class would silently break the parsing.
-
-Both classes were updated to use \texttt{ObjectMapper}: the listener writes
-\texttt{SensorDataDto} as a JSON string; the controller deserialises it back.
-This eliminates the coupling and makes the Redis value self-describing.
-
-\subsection{SensorDataDto --- English Field Names}
-
-The original \texttt{SensorDataDto} used Turkish field names
-(\texttt{cihazId}, \texttt{sicaklik}, \texttt{zaman}) throughout the Java
-codebase because the Python simulator publishes JSON with those keys.
-
-The final version decouples the wire format from the domain model using
-\texttt{@JsonProperty} annotations:
-
-\begin{lstlisting}[style=javaStyle,
-  caption={SensorDataDto: wire-format isolation via @JsonProperty}]
-public class SensorDataDto {
-  @JsonProperty("cihazId")  private String deviceId;    // device ID
-  @JsonProperty("sicaklik") private Double temperature; // Celsius
-  @JsonProperty("zaman")    private String timestamp;   // ISO-8601
-}
-\end{lstlisting}
-
-The Python simulator continues to publish Turkish JSON keys unchanged.
-All Java code after the DTO boundary uses English names exclusively.
-
-%% ============================================================
-\section{Future Work: Productisation to a B2B Chaos Engineering Platform}
+\section{Future Work}
 \label{sec:future}
 %% ============================================================
 
-While the current architecture serves as an effective testing laboratory, the
-ultimate vision is to abstract the chaos engine into a generic, \textbf{Gremlin}
-or \textbf{Chaos Mesh}-like \emph{B2B Chaos Engineering Platform}. This evolution
-comprises three major architectural shifts:
-
-\begin{enumerate}[leftmargin=1.8cm, label=\textbf{V\arabic*.}]
-  \item \textbf{Kubernetes-Native Execution:} Transitioning from Docker-based
-        Toxiproxy proxies to a Kubernetes Operator model, leveraging Linux \texttt{tc}
-        and eBPF to inject chaos directly at the OS or Pod level.
-  \item \textbf{DaemonSet Agent Architecture:} Replacing the centralised proxy approach
-        with lightweight distributed agents that customers install in their own clusters,
-        receiving deterministic chaos commands from a central Control Plane.
-  \item \textbf{Automated Abort (Safety Mechanism):} Integrating natively with client
-        Prometheus metrics to automatically halt chaos experiments (blast radius control)
-        within milliseconds if error rates or latencies exceed predefined thresholds.
+\begin{enumerate}[leftmargin=1.8cm, label=\textbf{F\arabic*.}, noitemsep]
+  \item \textbf{Redis Sentinel} --- automated master/replica failover.
+  \item \textbf{Multi-Broker Kafka} --- 3-broker KRaft cluster with replication factor 3.
+  \item \textbf{Circuit Breakers (Resilience4j)} --- fast-fail protection under slow degradation.
+  \item \textbf{Dead-Letter Queue} --- retention and replay for permanently failed outbox records.
+  \item \textbf{Distributed Tracing (OpenTelemetry / Jaeger)} --- cross-service latency correlation.
+  \item \textbf{Multi-Tenant IoT Streams} --- keyed partitioning across multiple \texttt{deviceId} producers.
 \end{enumerate}
-
-Furthermore, specific technical enhancements for the current stock-tracking system include:
-
-\begin{enumerate}[leftmargin=1.8cm, label=\textbf{F\arabic*.}]
-  \item \textbf{Redis Sentinel} — automatic failover from master to
-        standby; eliminate the manual promotion step.
-  \item \textbf{Multi-Broker Kafka} — 3-broker cluster with replication
-        factor 3 for genuine Kafka-level fault tolerance.
-  \item \textbf{Circuit Breakers (Resilience4j)} — prevent cascading
-        failures when Redis or MySQL degrade slowly rather than failing
-        instantly.
-  \item \textbf{Dead-Letter Queue} — persist permanently-failed Outbox
-        events for manual replay and auditing.
-  \item \textbf{Distributed Tracing (Zipkin/Jaeger)} — correlate spans
-        across HTTP, Kafka, and Redis to trace latency sources end-to-end.
-  \item \textbf{Reduced Redis Timeout} — lower the Lettuce connection
-        timeout from 5 s to 2 s to shorten the degraded-mode response
-        window.
-  \item \textbf{Multi-Tenant IoT Sensors} — support multiple \texttt{deviceId}
-        streams simultaneously; partition \texttt{warehouse-metrics} by
-        device.
-\end{enumerate}
-
-%% ============================================================
-\section{Conclusion}
-\label{sec:conclusion}
-%% ============================================================
-
-This paper has documented a pragmatic, \textbf{AP-focused} distributed
-system that demonstrates CAP Theorem trade-offs through live fault
-injection, and an iterative refactoring process that raised the codebase
-to professional quality standards.
-
-The principal contributions are:
-
-\begin{itemize}
-  \item A ten-container Docker Compose architecture covering the full
-        technology stack of a modern microservice system.
-  \item Systematic Toxiproxy experiments that make CAP trade-offs
-        \emph{measurable} rather than theoretical.
-  \item A correctly-wired \textbf{Transactional Outbox Pattern} that
-        upgrades stock-event delivery from \emph{at-most-once} to
-        \emph{at-least-once} without sacrificing stock-operation availability.
-  \item An end-to-end IoT pipeline (Python~$\to$ Kafka~$\to$ Redis~$\to$
-        SSE~$\to$ React) demonstrating heterogeneous producer/consumer integration.
-  \item 30+ Prometheus metrics and two Grafana dashboards that surface
-        partition effects in sub-15-second resolution.
-  \item A \textbf{domain-sliced package refactoring} that replaces the original
-        technical-layer layout with \texttt{stock/}, \texttt{sensor/}, and
-        \texttt{shared/} domain boundaries, improving cohesion, reducing
-        coupling, and enabling future microservice extraction.
-\end{itemize}
-
-The system remains \textbf{fully functional} under Redis or Kafka
-partitions --- the two failure modes most relevant to an AP-prioritised
-architecture --- while correctly failing fast under MySQL partitions where
-no safe consistency-preserving fallback exists.
 
 %% ============================================================
 %%  References
@@ -1462,8 +892,7 @@ Apache Software Foundation,
 
 \bibitem{toxiproxy}
 Shopify Inc.,
-\newblock \emph{Toxiproxy — A TCP proxy to simulate network and system
-  conditions},
+\newblock \emph{Toxiproxy --- A TCP proxy to simulate network and system conditions},
 \newblock \url{https://github.com/Shopify/toxiproxy}, 2023.
 
 \bibitem{richardson2018microservices}
@@ -1481,7 +910,7 @@ C.~Richardson,
 
 \begin{table}[H]
 \centering
-\caption{Technology versions used in the project}
+\caption{Technology versions}
 \begin{tabular}{@{}ll@{}}
 \toprule
 \textbf{Technology} & \textbf{Version} \\
@@ -1512,20 +941,20 @@ Nginx               & alpine \\
 \caption{Service port mapping}
 \begin{tabular}{@{}lrrp{5cm}@{}}
 \toprule
-\textbf{Service}     & \textbf{Internal} & \textbf{External} & \textbf{Purpose} \\
+\textbf{Service}      & \textbf{Internal} & \textbf{External} & \textbf{Purpose} \\
 \midrule
-MySQL (direct)       & 3306 & —    & Internal only \\
-MySQL (proxy)        & —    & 3307 & Toxiproxy testing \\
-Redis Master (direct)& 6379 & 6379 & Cache R/W \\
-Redis Master (proxy) & —    & 26379& Toxiproxy testing \\
-Redis Replica        & 6379 & 6380 & Read-only standby \\
-Kafka (internal)     & 9092 & 9092 & Event bus \\
-Kafka (proxy)        & —    & 29093& Toxiproxy testing \\
-Spring Boot API      & 8080 & 8080 & REST + SSE \\
-React Frontend       &   80 & 3000 & Web UI \\
-Grafana              & 3000 & 3001 & Dashboards \\
-Prometheus           & 9090 & 9090 & Metrics \\
-Toxiproxy API        & 8474 & 8666 & Toxic management \\
+MySQL (direct)        & 3306 & ---   & Internal only \\
+MySQL (proxy)         & ---  & 3307  & Toxiproxy testing \\
+Redis Master (direct) & 6379 & 6379  & Cache R/W \\
+Redis Master (proxy)  & ---  & 26379 & Toxiproxy testing \\
+Redis Replica         & 6379 & 6380  & Read-only standby \\
+Kafka (internal)      & 9092 & 9092  & Event bus \\
+Kafka (proxy)         & ---  & 29093 & Toxiproxy testing \\
+Spring Boot API       & 8080 & 8080  & REST + SSE \\
+React Frontend        &   80 & 3000  & Web UI \\
+Grafana               & 3000 & 3001  & Dashboards \\
+Prometheus            & 9090 & 9090  & Metrics \\
+Toxiproxy API         & 8474 & 8666  & Toxic management \\
 \bottomrule
 \end{tabular}
 \end{table}
