@@ -11,7 +11,9 @@
 [![Prometheus & Grafana](https://img.shields.io/badge/Observability-Prometheus_%2B_Grafana-F46800?logo=grafana&logoColor=white)](https://grafana.com/)
 [![Docker Compose](https://img.shields.io/badge/Docker_Compose-10_Containers-2496ED?logo=docker&logoColor=white)](docker-compose.yml)
 
-Distributed stock-tracking and IoT sensor telemetry platform built to measure **CAP Theorem** trade-offs under deterministic network fault injection (**Toxiproxy**).
+## About
+
+When designing my thesis, my initial goal was to practically demonstrate the validity of the CAP theorem, understand how it behaves under different conditions, and analyze the specific reactions of microservices in those scenarios. The idea originated from exploring what happens in large companies operating across 50 to 100 repositories when event or cache services fail, and identifying which design patterns can solve these issues—a topic I also chose due to my interest in distributed systems and large-scale architectures. As a natural byproduct of the experiments I conducted while learning, I incorporated Kafka, Redis, Docker, and their underlying mechanisms into the project. Consequently, the work evolved into exploring what changes when faults are actively injected into multi-layered systems—such as with Toxiproxy—and examining how seemingly chaotic architectures can be simplified by collecting metrics with Prometheus and visualizing them with Grafana. Although it started solely with the CAP theorem, I later expanded the architecture by integrating components like an IoT telemetry system and additional microservices to observe, analyze, and document how the system was affected. Ultimately, this project helped me better understand distributed systems and the roles of these microservices, resulting in a work that simplifies and explains both why the CAP theorem holds true and what system metrics actually represent.
 
 ---
 

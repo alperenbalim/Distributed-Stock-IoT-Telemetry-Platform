@@ -11,7 +11,9 @@
 [![Prometheus & Grafana](https://img.shields.io/badge/Observability-Prometheus_%2B_Grafana-F46800?logo=grafana&logoColor=white)](https://grafana.com/)
 [![Docker Compose](https://img.shields.io/badge/Docker_Compose-10_Containers-2496ED?logo=docker&logoColor=white)](docker-compose.yml)
 
-Deterministik ağ hata enjeksiyonu (**Toxiproxy**) altında **CAP Teoremi** ödünleşimlerini ölçmek için geliştirilmiş dağıtık stok takip ve IoT sensör telemetri platformu.
+## Hakkında
+
+Tezi kurgularken ilk hedefim, CAP teoreminin doğruluğunu pratikte göstermek, farklı durumlarda nasıl çalıştığını anlamak ve kullanılan mikroservislerin bu senaryolara verdiği spesifik tepkileri analiz etmekti. Projenin çıkış noktası, 50–100 repodan oluşan büyük ölçekli firmalarda event veya cache servislerinin hata vermesi halinde nasıl sonuçlar doğduğunu ve bu sorunların hangi tasarım desenleriyle çözülebileceğini incelemekti; dağıtık sistemlerin ve büyük mimarilerin işleyişine duyduğum ilgi de bu konuyu seçmemde belirleyici oldu. Öğrenme sürecinde yaptığım deneylerin doğal bir çıktısı olarak projeye Kafka, Redis, Docker ve bunların çalışma mekanizmalarını da dahil ettim. Böylece proje; çok katmanlı sistemlerde Toxiproxy ile kasıtlı hatalar üretildiğinde nelerin değiştiğini inceleyen, Prometheus ile metrik toplayıp Grafana ile görselleştirerek kaos gibi görünen büyük mimarilerin nasıl basitleştirilebileceğini irdeleyen bir yapıya dönüştü. Sadece CAP teoremiyle başlamasına rağmen ilerleyen süreçte sisteme IoT telemetri sistemi ve farklı mikroservisler ekleyerek yapının nasıl etkilendiğini gözlemledim, analiz ettim ve elde ettiğim sonuçları raporladım. Sonuç olarak bu çalışma hem dağıtık sistemleri ve kullanılan mikroservislerin işlevlerini daha iyi kavramama yardımcı oldu hem de CAP teoreminin neden doğru olduğunu ve sistem metriklerinin ne ifade ettiğini sadeleştirerek anlatan bir proje ortaya çıkmasını sağladı.
 
 ---
 
